@@ -108,10 +108,48 @@ jobs:
           echo "APP_PATH=$APP" >> "$GITHUB_ENV"
           echo "archive ok"
 
-      - name: Package IPA
+      - name: Export IPA
         run: |
           set -euo pipefail
-          APP="$APP_PATH"
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>uploadSymbols</key>
+            <true/>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
+          </dict>
+          </plist>
+          PLIST
+          rm -rf "$RUNNER_TEMP/export" && mkdir -p "$RUNNER_TEMP/export"
+          xcodebuild -exportArchive \\
+            -archivePath "$RUNNER_TEMP/RelayLink.xcarchive" \\
+            -exportPath "$RUNNER_TEMP/export" \\
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \\
+            -allowProvisioningUpdates \\
+            -authenticationKeyPath "$ASC_KEY_PATH" \\
+            -authenticationKeyID "$ASC_KEY_ID" \\
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" 2>&1 | tail -n 80
+          IPA="$(ls "$RUNNER_TEMP"/export/*.ipa | head -n 1)"
+          [ -f "$IPA" ] || { echo "::error::export produced no ipa"; ls -R "$RUNNER_TEMP/export"; exit 1; }
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
+          echo "export ok: $IPA"
+
+      - name: Verify IPA
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/unpack" && mkdir -p "$RUNNER_TEMP/unpack"
+          unzip -q "$IPA" -d "$RUNNER_TEMP/unpack"
+          APP="$RUNNER_TEMP/unpack/Payload/RelayLinkApp.app"
+          [ -d "$APP" ] || { echo "::error::ipa has no app"; exit 1; }
           [ -f "$APP/embedded.mobileprovision" ] || { echo "::error::missing embedded.mobileprovision"; exit 1; }
           python3 - "$APP" <<'PY'
           import os, pathlib, plistlib, subprocess, sys
@@ -137,20 +175,16 @@ jobs:
           print("version:", info.get("CFBundleShortVersionString"), "build:", info.get("CFBundleVersion"))
           assert info.get("CFBundleIdentifier") == bundle, "info bundle mismatch"
           PY
-          rm -rf "$RUNNER_TEMP/Payload" "$RUNNER_TEMP/RelayLink.ipa"
-          mkdir -p "$RUNNER_TEMP/Payload"
-          cp -R "$APP" "$RUNNER_TEMP/Payload/"
-          ( cd "$RUNNER_TEMP" && /usr/bin/zip -qry RelayLink.ipa Payload )
-          echo "IPA=$RUNNER_TEMP/RelayLink.ipa" >> "$GITHUB_ENV"
-          ls -l "$RUNNER_TEMP/RelayLink.ipa"
+          codesign --verify --deep --strict "$APP"
+          echo "ipa ok"
 
       - name: Upload to App Store Connect
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/asc-out" && mkdir -p "$RUNNER_TEMP/asc-out"
           set +e
-          xcrun altool --upload-app -f "$IPA" -t ios \
-            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" \
+          xcrun altool --upload-app -f "$IPA" -t ios \\
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" \\
             --output-format json > "$RUNNER_TEMP/asc-out/upload.json" 2> "$RUNNER_TEMP/asc-out/upload.err"
           rc=$?
           set -e
