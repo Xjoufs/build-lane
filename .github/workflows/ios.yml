@@ -246,3 +246,71 @@ jobs:
               raise SystemExit(1)
           print("upload accepted")
           PY
+
+  unit-tests:
+    name: iOS unit tests
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+      SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+    steps:
+      - name: Check secrets
+        run: |
+          set -euo pipefail
+          for k in SOURCE_REPO SOURCE_TOKEN; do
+            [ -n "${!k:-}" ] || { echo "::error::missing secret $k"; exit 1; }
+          done
+          echo "secrets ok"
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          fetch-depth: 1
+
+      - name: Select Xcode 26
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_26.3.app
+          xcodebuild -version
+
+      - name: Prepare project
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          mkdir -p Config
+          cat > Config/Signing.xcconfig <<'XCCONFIG'
+          CODE_SIGN_STYLE = Automatic
+          DEVELOPMENT_TEAM =
+          RL_BUNDLE_ID = com.example.relaylink.demo
+          XCCONFIG
+          xcodegen generate
+
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          j = json.load(sys.stdin)
+          for runtime, devices in sorted(j.get("devices", {}).items()):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"]); raise SystemExit(0)
+          raise SystemExit(1)
+          ')
+          echo "simulator: $UDID"
+          set +e
+          xcodebuild test -project RelayLink.xcodeproj -scheme RelayLink \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$RUNNER_TEMP/test.log" | tail -n 120
+          rc=${PIPESTATUS[0]}
+          set -e
+          grep -E "Test Suite|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)" "$RUNNER_TEMP/test.log" | tail -n 30 || true
+          exit "$rc"
