@@ -88,6 +88,42 @@ jobs:
           echo "BUILD_NUMBER=$BN" >> "$GITHUB_ENV"
           echo "build number $BN"
 
+      - name: Reset stale API certificates
+        run: |
+          set -euo pipefail
+          b64url() { openssl base64 -A | sed 's#+#-#g; s#/#_#g' | tr -d '='; }
+          NOW=$(date +%s)
+          H=$(printf '{"alg":"ES256","kid":"%s","typ":"JWT"}' "$ASC_KEY_ID" | b64url)
+          P=$(printf '{"iss":"%s","iat":%s,"exp":%s,"aud":"appstoreconnect-v1"}' "$ASC_ISSUER_ID" "$NOW" "$((NOW + 600))" | b64url)
+          S=$(printf '%s.%s' "$H" "$P" | openssl dgst -sha256 -sign "$ASC_KEY_PATH" -binary | python3 -c '
+          import sys, base64
+          d = sys.stdin.buffer.read()
+          def rd(b, i):
+              t = b[i]; l = b[i+1]; i += 2
+              if l & 0x80:
+                  n = l & 0x7f; l = int.from_bytes(b[i:i+n], "big"); i += n
+              return t, b[i:i+l], i + l
+          _, seq, _ = rd(d, 0)
+          _, r, i = rd(seq, 0)
+          _, s, _ = rd(seq, i)
+          print(base64.urlsafe_b64encode(int.from_bytes(r, "big").to_bytes(32, "big") + int.from_bytes(s, "big").to_bytes(32, "big")).decode().rstrip("="))
+          ')
+          TOKEN="$H.$P.$S"
+          curl -g -fsS -H "Authorization: Bearer $TOKEN" "https://api.appstoreconnect.apple.com/v1/certificates?limit=200&fields[certificates]=name,certificateType" -o "$RUNNER_TEMP/certs.json"
+          python3 - "$RUNNER_TEMP/certs.json" <<'PY' > "$RUNNER_TEMP/certs2del.txt"
+          import json, sys
+          j = json.load(open(sys.argv[1]))
+          for c in j.get("data", []):
+              a = c.get("attributes", {})
+              if "Created via API" in (a.get("name") or ""):
+                  print(c["id"])
+          PY
+          while read -r id; do
+            [ -n "$id" ] || continue
+            code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $TOKEN" "https://api.appstoreconnect.apple.com/v1/certificates/$id")
+            echo "deleted stale cert $id -> HTTP $code"
+          done < "$RUNNER_TEMP/certs2del.txt"
+
       - name: Archive
         run: |
           set -euo pipefail
@@ -130,13 +166,13 @@ jobs:
           </plist>
           PLIST
           rm -rf "$RUNNER_TEMP/export" && mkdir -p "$RUNNER_TEMP/export"
-          xcodebuild -exportArchive \\
-            -archivePath "$RUNNER_TEMP/RelayLink.xcarchive" \\
-            -exportPath "$RUNNER_TEMP/export" \\
-            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \\
-            -allowProvisioningUpdates \\
-            -authenticationKeyPath "$ASC_KEY_PATH" \\
-            -authenticationKeyID "$ASC_KEY_ID" \\
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/RelayLink.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID" 2>&1 | tail -n 80
           IPA="$(ls "$RUNNER_TEMP"/export/*.ipa | head -n 1)"
           [ -f "$IPA" ] || { echo "::error::export produced no ipa"; ls -R "$RUNNER_TEMP/export"; exit 1; }
@@ -183,8 +219,8 @@ jobs:
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/asc-out" && mkdir -p "$RUNNER_TEMP/asc-out"
           set +e
-          xcrun altool --upload-app -f "$IPA" -t ios \\
-            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" \\
+          xcrun altool --upload-app -f "$IPA" -t ios \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" \
             --output-format json > "$RUNNER_TEMP/asc-out/upload.json" 2> "$RUNNER_TEMP/asc-out/upload.err"
           rc=$?
           set -e
