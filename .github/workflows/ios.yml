@@ -1,0 +1,172 @@
+name: ios-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: source revision (branch, tag or commit)
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-build
+  cancel-in-progress: false
+
+jobs:
+  archive-upload:
+    name: Archive and upload
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      IOS_BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+      RELAY_HOST: ${{ secrets.RELAY_HOST }}
+      SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+      SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+    steps:
+      - name: Check secrets
+        run: |
+          set -euo pipefail
+          for k in SOURCE_REPO SOURCE_TOKEN APPLE_TEAM_ID IOS_BUNDLE_ID ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY; do
+            [ -n "${!k:-}" ] || { echo "::error::missing secret $k"; exit 1; }
+          done
+          case "$ASC_PRIVATE_KEY" in
+            *"BEGIN PRIVATE KEY"*) ;;
+            *) echo "::error::ASC_PRIVATE_KEY is not a .p8 key"; exit 1 ;;
+          esac
+          echo "secrets ok"
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          fetch-depth: 1
+
+      - name: Prepare project
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          python3 - <<'PY'
+          import json, os, pathlib, re
+          host = os.environ.get("RELAY_HOST", "").strip()
+          if host:
+              p = pathlib.Path("Sources/RelayLinkApp/default-config.json")
+              cfg = json.loads(p.read_text(encoding="utf-8"))
+              cfg["backendHost"] = host
+              p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          pathlib.Path("Config/Signing.xcconfig").write_text(
+              "CODE_SIGN_STYLE = Automatic\n"
+              "DEVELOPMENT_TEAM = " + os.environ["APPLE_TEAM_ID"] + "\n"
+              "RL_BUNDLE_ID = " + os.environ["IOS_BUNDLE_ID"] + "\n",
+              encoding="utf-8")
+          py = pathlib.Path("project.yml")
+          s = py.read_text(encoding="utf-8")
+          m = re.search(r"^([ \t]+)CFBundleDisplayName: RelayLink[ \t]*$", s, re.M)
+          if m and "ITSAppUsesNonExemptEncryption" not in s:
+              s = s[:m.end()] + "\n" + m.group(1) + "ITSAppUsesNonExemptEncryption: false" + s[m.end():]
+              py.write_text(s, encoding="utf-8")
+          PY
+          xcodegen generate
+
+      - name: Prepare key and build number
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          KEY="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s\n' "$ASC_PRIVATE_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          BN="$(date -u +%s)"
+          echo "ASC_KEY_PATH=$KEY" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$BN" >> "$GITHUB_ENV"
+          echo "build number $BN"
+
+      - name: Archive
+        run: |
+          set -euo pipefail
+          xcodebuild -project RelayLink.xcodeproj -scheme RelayLinkApp -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/RelayLink.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            archive 2>&1 | tail -n 120
+          APP="$RUNNER_TEMP/RelayLink.xcarchive/Products/Applications/RelayLinkApp.app"
+          [ -d "$APP" ] || { echo "::error::archive has no app"; exit 1; }
+          codesign --verify --deep --strict "$APP"
+          echo "APP_PATH=$APP" >> "$GITHUB_ENV"
+          echo "archive ok"
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="$APP_PATH"
+          [ -f "$APP/embedded.mobileprovision" ] || { echo "::error::missing embedded.mobileprovision"; exit 1; }
+          python3 - "$APP" <<'PY'
+          import os, pathlib, plistlib, subprocess, sys
+          app = sys.argv[1]
+          raw = subprocess.run(["security", "cms", "-D", "-i", app + "/embedded.mobileprovision"],
+                               capture_output=True, check=True).stdout
+          prof = plistlib.loads(raw)
+          ent = prof.get("Entitlements", {})
+          team = os.environ["APPLE_TEAM_ID"]
+          bundle = os.environ["IOS_BUNDLE_ID"]
+          assert team in prof.get("TeamIdentifier", []), "team mismatch"
+          assert ent.get("com.apple.developer.team-identifier") == team, "team mismatch"
+          assert any(ent.get("application-identifier") == p + "." + bundle
+                     for p in prof.get("ApplicationIdentifierPrefix", [])), "bundle id mismatch"
+          assert "iOS" in prof.get("Platform", []), "not iOS"
+          assert "ProvisionedDevices" not in prof, "not an App Store profile"
+          assert not prof.get("ProvisionsAllDevices", False), "not an App Store profile"
+          if ent.get("get-task-allow") is True:
+              raise SystemExit("debug profile")
+          print("profile ok:", prof.get("Name"), prof.get("UUID"))
+          info = plistlib.loads(pathlib.Path(app, "Info.plist").read_bytes())
+          print("bundle:", info.get("CFBundleIdentifier"))
+          print("version:", info.get("CFBundleShortVersionString"), "build:", info.get("CFBundleVersion"))
+          assert info.get("CFBundleIdentifier") == bundle, "info bundle mismatch"
+          PY
+          rm -rf "$RUNNER_TEMP/Payload" "$RUNNER_TEMP/RelayLink.ipa"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+          ( cd "$RUNNER_TEMP" && /usr/bin/zip -qry RelayLink.ipa Payload )
+          echo "IPA=$RUNNER_TEMP/RelayLink.ipa" >> "$GITHUB_ENV"
+          ls -l "$RUNNER_TEMP/RelayLink.ipa"
+
+      - name: Upload to App Store Connect
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/asc-out" && mkdir -p "$RUNNER_TEMP/asc-out"
+          set +e
+          xcrun altool --upload-app -f "$IPA" -t ios \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" \
+            --output-format json > "$RUNNER_TEMP/asc-out/upload.json" 2> "$RUNNER_TEMP/asc-out/upload.err"
+          rc=$?
+          set -e
+          tail -n 40 "$RUNNER_TEMP/asc-out/upload.err" || true
+          python3 - "$RUNNER_TEMP/asc-out/upload.json" "$rc" <<'PY'
+          import json, sys
+          raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          rc = int(sys.argv[2])
+          try:
+              d = json.loads(raw)
+          except Exception:
+              print("altool produced no JSON, exit", rc)
+              print(raw[:1000])
+              raise SystemExit(1)
+          print(json.dumps(d, ensure_ascii=False, indent=2)[:1500])
+          if rc != 0 or d.get("product-errors"):
+              raise SystemExit(1)
+          print("upload accepted")
+          PY
