@@ -22,6 +22,7 @@ concurrency:
 jobs:
   archive-upload:
     name: Archive and upload
+    needs: unit-tests
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 45
     env:
@@ -312,6 +313,15 @@ jobs:
           RL_BUNDLE_ID = com.example.relaylink.demo
           XCCONFIG
           xcodegen generate
+
+      - name: Compile app for simulator
+        run: |
+          set -euo pipefail
+          xcodebuild build -project RelayLink.xcodeproj -scheme RelayLinkApp \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/dd-app" \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$RUNNER_TEMP/build-app.log" | tail -n 120
 
       - name: Run unit tests
         run: |
