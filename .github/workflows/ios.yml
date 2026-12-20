@@ -261,7 +261,7 @@ jobs:
           repository: ${{ secrets.SOURCE_REPO }}
           ref: ${{ inputs.ref }}
           token: ${{ secrets.SOURCE_TOKEN }}
-          fetch-depth: 1
+          fetch-depth: 5
           persist-credentials: false
 
       - name: Select Xcode 27
@@ -274,6 +274,11 @@ jobs:
           sudo xcode-select -s "$X"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Compare release performance and results
+        run: |
+          set -euo pipefail
+          bash Tests/Performance/check.sh
 
       - name: Prepare project
         run: |
