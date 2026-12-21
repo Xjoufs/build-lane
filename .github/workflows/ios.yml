@@ -191,6 +191,26 @@ jobs:
               raise SystemExit("debug profile")
           print("App Store profile verified")
           info = plistlib.loads(pathlib.Path(app, "Info.plist").read_bytes())
+          import re
+          expected = re.search(r"^\s*CFBundleDisplayName:\s*(\S+)\s*$",
+                               pathlib.Path("project.yml").read_text(encoding="utf-8"), re.M)
+          assert expected and info.get("CFBundleDisplayName") == expected.group(1), "display name mismatch"
+          assert info.get("CFBundleName") == info["CFBundleDisplayName"], "bundle name mismatch"
+          assert info.get("ITSAppUsesNonExemptEncryption") is False, "missing compliance setting"
+          print("Display name verified")
+          metadata = pathlib.Path(app, "Metadata.appintents")
+          actions = [p for p in metadata.glob("*.actionsdata") if p.stat().st_size > 0]
+          assert actions, "App Intents metadata missing"
+          print("App Intents metadata verified")
+          for p in actions:
+              try:
+                  document = json.loads(p.read_bytes())
+              except (UnicodeError, ValueError):
+                  continue
+              if isinstance(document, dict) and isinstance(document.get("actions"), (dict, list)):
+                  total = len(document["actions"])
+                  print("Indexed actions:", total)
+                  assert total >= 10, "missing shortcut actions"
           cfg = json.loads(pathlib.Path(app, "default-config.json").read_text(encoding="utf-8"))
           assert cfg.get("backendHost") == os.environ["RELAY_HOST"].strip(), "relay host mismatch"
           assert int(cfg["tracePort"]) == 9444 and int(cfg["diagnosticsPort"]) == 9446, "diagnostic ports mismatch"
@@ -261,7 +281,7 @@ jobs:
           repository: ${{ secrets.SOURCE_REPO }}
           ref: ${{ inputs.ref }}
           token: ${{ secrets.SOURCE_TOKEN }}
-          fetch-depth: 5
+          fetch-depth: 10
           persist-credentials: false
 
       - name: Select Xcode 27
