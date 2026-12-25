@@ -117,10 +117,9 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$ASC_KEY_PATH" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            CODE_SIGN_IDENTITY=- \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_STYLE=Automatic \
             archive 2>&1 | awk '/error:|failed with exit|^\*\* |^Test Suite |^Executed |^Command .* failed/ {print}' | tail -n 120
           APP="$RUNNER_TEMP/RelayLink.xcarchive/Products/Applications/RelayLinkApp.app"
           [ -d "$APP" ] || { echo "::error::archive has no app"; exit 1; }
@@ -189,7 +188,22 @@ jobs:
           assert not prof.get("ProvisionsAllDevices", False), "not an App Store profile"
           if ent.get("get-task-allow") is True:
               raise SystemExit("debug profile")
+          signed = plistlib.loads(subprocess.run(
+              ["codesign", "-d", "--entitlements", ":-", app],
+              capture_output=True, check=True).stdout)
+          for key in ("application-identifier", "com.apple.developer.team-identifier"):
+              assert signed.get(key) == ent[key], "signed identity mismatch"
+          assert not signed.get("get-task-allow", False), "debug signing"
+          import re
+          setting = re.search(r"^\s*CODE_SIGN_ENTITLEMENTS:\s*(\S+)\s*$",
+                              pathlib.Path("project.yml").read_text(encoding="utf-8"), re.M)
+          assert setting, "missing application entitlements"
+          requested = plistlib.loads(pathlib.Path(setting.group(1)).read_bytes())
+          assert requested, "empty application entitlements"
+          for key, value in requested.items():
+              assert signed.get(key) == value and ent.get(key) == value, "capability missing from signature or profile"
           print("App Store profile verified")
+          print("Signed app capabilities verified")
           info = plistlib.loads(pathlib.Path(app, "Info.plist").read_bytes())
           import re
           expected = re.search(r"^\s*CFBundleDisplayName:\s*(\S+)\s*$",
