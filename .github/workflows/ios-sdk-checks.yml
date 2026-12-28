@@ -1,0 +1,103 @@
+name: Public SDK type checks
+'on':
+  push:
+    branches: [sdk-checks-20261228]
+permissions: {}
+jobs:
+  public-interfaces:
+    runs-on: xcode-27
+    timeout-minutes: 12
+    steps:
+      - name: Typecheck Swift examples using only the installed SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort | tail -n 1 || true)"
+          if [ -z "$DEVELOPER_DIR" ]; then unset DEVELOPER_DIR; fi
+          xcodebuild -version
+          python3 - <<'PY'
+          import json, re, subprocess as sp, tempfile
+          from pathlib import Path
+
+          def xcrun(*args):
+              return sp.check_output(["xcrun","--sdk","iphoneos",*args], text=True).strip()
+
+          root = xcrun("--show-sdk-path")
+          version = xcrun("--show-sdk-version")
+          current = "arm64-apple-ios" + ".".join(version.split(".")[:2])
+          print("SDK_VERSION", version, flush=True)
+          cases = [
+              ("external", "ExternalAccessory", "ea: EAAccessory",
+               'let _ = EASession(accessory: ARG, forProtocol: "example")',
+               "ea", "EAAccessory"),
+              ("worker", "AccessorySetupKit\nimport AccessoryTransportExtension", "paired: ASAccessory",
+               "let _: AccessoryTransport = .internet\n_ = try await AccessoryWorker.requestAuthorization(for: ARG)",
+               "paired", "ASAccessory"),
+          ]
+          keys = [
+              ("external_list","ExternalAccessory","EAAccessoryManager","[EAAccessory]","connectedAccessories"),
+              ("session_list","AccessorySetupKit","ASAccessorySession","[ASAccessory]","accessories"),
+              ("last_location","CoreLocation","CLLocationManager","CLLocation?","location"),
+          ]
+          def check(name, target, module, params, expr, expect):
+              src = "import Foundation\nimport Network\nimport " + module + "\n"
+              src += "@MainActor func check(" + params + ") async throws {\n" + expr + "\n}\n"
+              res = sp.run(["xcrun","--sdk","iphoneos","swiftc","-typecheck","-parse-as-library",
+                            "-swift-version","5","-sdk",root,"-target",target,"-"],
+                            text=True, input=src, capture_output=True)
+              errors = [l.split("error: ",1)[1] for l in res.stderr.splitlines()
+                        if re.search(r":\d+:\d+: error: ", l)]
+              if res.returncode == 0:
+                  state = "accepted"
+              elif expect and errors and all(all(k in e for k in expect) for e in errors):
+                  state = "rejected"
+              else:
+                  state = "inconclusive"
+              print("SDK_TEST", target, name, state, (errors or [""])[0][:320], flush=True)
+              return state
+          outcomes = []
+          for mod, library, params, expr, ref, required in cases:
+              for target in (["arm64-apple-ios17.0",current] if mod == "external" else [current]):
+                  args = params + ", address: URL, endpoint: NWEndpoint"
+                  state = check(mod+"_control",target,library,args,expr.replace("ARG",ref),[])
+                  outcomes.append(state)
+                  if state != "accepted": continue
+                  for arg, typ in [("address","URL"),("endpoint","NWEndpoint")]:
+                      outcomes.append(check(mod+"_"+typ,target,library,args,expr.replace("ARG",arg),[typ,required]))
+          for name,lib,owner,kind,prop in keys:
+              expr = "let _: KeyPath<"+owner+", "+kind+"> = \\."+prop
+              state = check(name+"_read",current,lib,"",expr,[])
+              outcomes.append(state)
+              if state == "accepted":
+                  outcomes.append(check(name+"_write",current,lib,"",expr.replace("KeyPath","WritableKeyPath"),["WritableKeyPath"]))
+
+          for lib in ("CoreLocation","AccessoryTransportExtension","ExternalAccessory","AccessorySetupKit"):
+              with tempfile.TemporaryDirectory() as tmp:
+                  run = sp.run(["xcrun","swift-symbolgraph-extract","-sdk",root,"-target",current,
+                                "-module-name",lib,"-minimum-access-level","public","-output-dir",tmp],
+                                text=True, capture_output=True)
+                  if run.returncode:
+                      print("SDK_MODULE",lib,"unavailable")
+                      continue
+                  symbols = set()
+                  for f in Path(tmp).glob("*.symbols.json"):
+                      for sym in json.loads(f.read_bytes())["symbols"]:
+                          if sym.get("accessLevel") not in ("public","open"): continue
+                          path = ".".join(sym["pathComponents"])
+                          decl = "".join(t["spelling"] for t in sym.get("declarationFragments",[]))
+                          symbols.add((path,decl))
+                  print("SDK_MODULE",lib,len(symbols))
+                  for cls in ("CLLocationManager","ASDiscoveryDescriptor","EASession","EAAccessoryManager",
+                              "EAAccessory","ASAccessory","ASAccessorySession","AccessoryWorker","AccessoryTransport",
+                              "AccessoryTransportSession","AccessoryTransportSession.Request","AccessoryFeature"):
+                      names = sorted({p.rpartition(".")[2] for p,d in symbols if p.rpartition(".")[0]==cls})
+                      if names: print("SDK_MEMBERS",cls,",".join(names))
+                  for p,d in sorted(symbols):
+                      if re.search(r"\b(URL|NSURL|NWEndpoint|NWConnection|NWListener|URLRequest)\b",d) or (
+                          "accessory" in (p+d).lower() if lib=="CoreLocation" else "location" in (p+d).lower()):
+                          print("SDK_MATCH",lib,p,d[:190])
+          print("SDK_TOTAL",len(outcomes),"accepted",outcomes.count("accepted"),
+                "rejected",outcomes.count("rejected"),"inconclusive",outcomes.count("inconclusive"))
+          if len(outcomes)!=15 or "inconclusive" in outcomes:
+              raise SystemExit("One or more cases require inspection")
+          PY
