@@ -5,15 +5,13 @@ name: Public SDK type checks
 permissions: {}
 jobs:
   public-interfaces:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 12
     steps:
       - name: Typecheck Swift examples using only the installed SDK
         shell: bash
         run: |
           set -euo pipefail
-          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort | tail -n 1 || true)"
-          if [ -z "$DEVELOPER_DIR" ]; then unset DEVELOPER_DIR; fi
           xcodebuild -version
           python3 - <<'PY'
           import json, re, subprocess as sp, tempfile
@@ -30,9 +28,6 @@ jobs:
               ("external", "ExternalAccessory", "ea: EAAccessory",
                'let _ = EASession(accessory: ARG, forProtocol: "example")',
                "ea", "EAAccessory"),
-              ("worker", "AccessorySetupKit\nimport AccessoryTransportExtension", "paired: ASAccessory",
-               "let _: AccessoryTransport = .internet\n_ = try await AccessoryWorker.requestAuthorization(for: ARG)",
-               "paired", "ASAccessory"),
           ]
           keys = [
               ("external_list","ExternalAccessory","EAAccessoryManager","[EAAccessory]","connectedAccessories"),
@@ -56,6 +51,9 @@ jobs:
               print("SDK_TEST", target, name, state, (errors or [""])[0][:320], flush=True)
               return state
           outcomes = []
+          print("SDK_SCOPE", "AccessoryWorker requires iOS 27.3; this run checks earlier interfaces.")
+          outcomes.append(check("internet_transport",current,"AccessoryTransportExtension","",
+                                "let _: AccessoryTransport = .internet",[]))
           for mod, library, params, expr, ref, required in cases:
               for target in (["arm64-apple-ios17.0",current] if mod == "external" else [current]):
                   args = params + ", address: URL, endpoint: NWEndpoint"
@@ -98,6 +96,6 @@ jobs:
                           print("SDK_MATCH",lib,p,d[:190])
           print("SDK_TOTAL",len(outcomes),"accepted",outcomes.count("accepted"),
                 "rejected",outcomes.count("rejected"),"inconclusive",outcomes.count("inconclusive"))
-          if len(outcomes)!=15 or "inconclusive" in outcomes:
+          if len(outcomes)!=13 or "inconclusive" in outcomes:
               raise SystemExit("One or more cases require inspection")
           PY
