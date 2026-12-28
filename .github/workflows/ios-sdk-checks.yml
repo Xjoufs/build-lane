@@ -5,13 +5,33 @@ name: Public SDK type checks
 permissions: {}
 jobs:
   public-interfaces:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 12
     steps:
       - name: Typecheck Swift examples using only the installed SDK
         shell: bash
         run: |
           set -euo pipefail
+          selected=$(python3 - <<'PY'
+          import os, subprocess as sp, sys
+          from pathlib import Path
+          installed = set(p.resolve() for p in Path("/Applications").glob("Xcode*.app"))
+          choices = []
+          for app in sorted(installed):
+              developer = app / "Contents" / "Developer"
+              proc = sp.run(["xcrun","--sdk","iphoneos","--show-sdk-version"],
+                            env=dict(os.environ,DEVELOPER_DIR=str(developer)), text=True, capture_output=True)
+              if proc.returncode: continue
+              version = tuple(int(v) for v in proc.stdout.strip().split("."))
+              print("SDK_INSTALLED",app.name,proc.stdout.strip(),file=sys.stderr)
+              if version >= (27,3):
+                  choices.append((version,developer))
+          if not choices:
+              sys.exit("This test needs iPhoneOS SDK 27.3 or newer")
+          print(max(choices)[1])
+          PY
+          )
+          export DEVELOPER_DIR="$selected"
           xcodebuild -version
           python3 - <<'PY'
           import json, re, subprocess as sp, tempfile
@@ -22,12 +42,16 @@ jobs:
 
           root = xcrun("--show-sdk-path")
           version = xcrun("--show-sdk-version")
+          assert tuple(int(v) for v in version.split(".")) >= (27,3)
           current = "arm64-apple-ios" + ".".join(version.split(".")[:2])
           print("SDK_VERSION", version, flush=True)
           cases = [
               ("external", "ExternalAccessory", "ea: EAAccessory",
                'let _ = EASession(accessory: ARG, forProtocol: "example")',
                "ea", "EAAccessory"),
+              ("worker", "AccessorySetupKit\nimport AccessoryTransportExtension", "paired: ASAccessory",
+               "let _: AccessoryTransport = .internet\n_ = try await AccessoryWorker.requestAuthorization(for: ARG)",
+               "paired", "ASAccessory"),
           ]
           keys = [
               ("external_list","ExternalAccessory","EAAccessoryManager","[EAAccessory]","connectedAccessories"),
@@ -51,9 +75,6 @@ jobs:
               print("SDK_TEST", target, name, state, (errors or [""])[0][:320], flush=True)
               return state
           outcomes = []
-          print("SDK_SCOPE", "AccessoryWorker requires iOS 27.3; this run checks earlier interfaces.")
-          outcomes.append(check("internet_transport",current,"AccessoryTransportExtension","",
-                                "let _: AccessoryTransport = .internet",[]))
           for mod, library, params, expr, ref, required in cases:
               for target in (["arm64-apple-ios17.0",current] if mod == "external" else [current]):
                   args = params + ", address: URL, endpoint: NWEndpoint"
@@ -96,6 +117,6 @@ jobs:
                           print("SDK_MATCH",lib,p,d[:190])
           print("SDK_TOTAL",len(outcomes),"accepted",outcomes.count("accepted"),
                 "rejected",outcomes.count("rejected"),"inconclusive",outcomes.count("inconclusive"))
-          if len(outcomes)!=13 or "inconclusive" in outcomes:
+          if len(outcomes)!=15 or "inconclusive" in outcomes:
               raise SystemExit("One or more cases require inspection")
           PY
