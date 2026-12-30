@@ -344,7 +344,13 @@ jobs:
 
           start = time.monotonic()
           def progress(stage):
-              print(f"[{int(time.monotonic() - start):4}s] {stage}", flush=True)
+              stamp = f"[{int(time.monotonic() - start):4}s] {stage}"
+              print(stamp, flush=True)
+              if "GITHUB_STEP_SUMMARY" in os.environ and not stage.startswith("Executed "):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                      print("- " + stamp, file=summary)
+              if "error in case" in stage or "timeout," in stage or stage in ("XCTest", "UI suite") or stage.startswith("iOS "):
+                  print(f"::notice::{stamp}", flush=True)
 
           def invoke(args, timeout, phase, report=False):
               # Raw simulator output stays on this runner. Report only fixed labels and numeric counts.
@@ -430,13 +436,19 @@ jobs:
                         for d in values if d.get("isAvailable") and "iPhone" in d.get("name", "")]
           if not candidates:
               raise SystemExit("No iPhone simulator is available")
-          version, udid = candidates[0]
+          version, udid = max(candidates, key=lambda pair: pair[0])
           progress("iOS " + ".".join(map(str, version)))
           invoke(["xcrun", "simctl", "bootstatus", udid, "-b"], 300, "boot simulator")
-          invoke(["xcodebuild", "test", "-project", "RelayLink.xcodeproj", "-scheme", "RelayLink",
+          try:
+              invoke(["xcodebuild", "test", "-project", "RelayLink.xcodeproj", "-scheme", "RelayLink",
                   "-destination", "platform=iOS Simulator,id=" + udid,
                   "-derivedDataPath", os.path.join(os.environ["RUNNER_TEMP"], "dd"),
                   "-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "YES",
                   "-default-test-execution-time-allowance", "720", "-maximum-test-execution-time-allowance", "900",
-                  "CODE_SIGNING_ALLOWED=NO"], 2400, "build and test", report=True)
+                  "CODE_SIGNING_ALLOWED=NO"], 1800, "build and test", report=True)
+          finally:
+              try:
+                  sp.run(["xcrun", "simctl", "shutdown", udid], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
+              except sp.TimeoutExpired:
+                  progress("simulator shutdown timed out")
           PY
