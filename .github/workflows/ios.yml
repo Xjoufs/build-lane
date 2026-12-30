@@ -378,7 +378,7 @@ jobs:
                           count = re.match(r"Executed (\d+) tests?, with (\d+) failures?", line)
                           if count:
                               values = tuple(map(int, count.groups()))
-                              if values not in totals and (values[0] >= 4 or values[1]):
+                              if state == "UI suite" or (values not in totals and (values[0] >= 4 or values[1])):
                                   progress(f"Executed {values[0]} tests, with {values[1]} failures")
                               totals.add(values)
                           if line == "** TEST SUCCEEDED **":
@@ -389,7 +389,13 @@ jobs:
                           if "timed out" in line.lower() or "time allowance" in line.lower():
                               progress("XCTest reported a timeout")
                           if line.startswith("error:") or ": error:" in line:
-                              progress("build or test error")
+                              where = re.search(r"\.swift:(\d+)", line)
+                              number = int(where.group(1)) if where else 0
+                              reasons = ["XCTAssertTrue", "XCTAssertFalse", "XCTAssertEqual", "Failed to launch",
+                                         "not hittable", "Failed to tap", "No matches found", "timed out",
+                                         "Failed to get matching snapshot", "Failed to load", "crashed", "Lost connection"]
+                              kind = next((r for r in reasons if r.lower() in line.lower()), "other")
+                              progress(f"error in case {completed + 1}, source line {number}, category: {kind}")
                   while proc.poll() is None:
                       consume()
                       now = time.monotonic()
@@ -424,7 +430,7 @@ jobs:
                         for d in values if d.get("isAvailable") and "iPhone" in d.get("name", "")]
           if not candidates:
               raise SystemExit("No iPhone simulator is available")
-          version, udid = max(candidates, key=lambda pair: pair[0])
+          version, udid = candidates[0]
           progress("iOS " + ".".join(map(str, version)))
           invoke(["xcrun", "simctl", "bootstatus", udid, "-b"], 300, "boot simulator")
           invoke(["xcodebuild", "test", "-project", "RelayLink.xcodeproj", "-scheme", "RelayLink",
