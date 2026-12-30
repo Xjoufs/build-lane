@@ -276,7 +276,7 @@ jobs:
   unit-tests:
     name: iOS unit tests
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 55
     env:
       SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
       SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
@@ -338,25 +338,99 @@ jobs:
       - name: Run unit tests
         run: |
           set -euo pipefail
-          UDID=$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          j = json.load(sys.stdin)
-          for runtime, devices in sorted(j.get("devices", {}).items()):
-              if "iOS" not in runtime:
-                  continue
-              for d in devices:
-                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                      print(d["udid"]); raise SystemExit(0)
-          raise SystemExit(1)
-          ')
-          echo "simulator: $UDID"
-          set +e
-          xcodebuild test -project RelayLink.xcodeproj -scheme RelayLink \
-            -destination "platform=iOS Simulator,id=$UDID" \
-            -derivedDataPath "$RUNNER_TEMP/dd" \
-            CODE_SIGNING_ALLOWED=NO \
-            2>&1 | tee "$RUNNER_TEMP/test.log" | awk '/error:|failed with exit|^\*\* |^Test Suite |^Executed |^Command .* failed/ {print}' | tail -n 120
-          rc=${PIPESTATUS[0]}
-          set -e
-          grep -E "Test Suite|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)" "$RUNNER_TEMP/test.log" | tail -n 30 || true
-          exit "$rc"
+          python3 - <<'PY'
+          import json, os, re, signal, subprocess as sp, time
+          from pathlib import Path
+
+          start = time.monotonic()
+          def progress(stage):
+              print(f"[{int(time.monotonic() - start):4}s] {stage}", flush=True)
+
+          def invoke(args, timeout, phase, report=False):
+              # Raw simulator output stays on this runner. Report only fixed labels and numeric counts.
+              progress(phase)
+              path = Path(os.environ["RUNNER_TEMP"]) / "ios-simulator.log"
+              with path.open("wb") as raw, path.open("rb") as lines:
+                  proc = sp.Popen(args, stdout=raw, stderr=sp.STDOUT, start_new_session=True)
+                  began = heartbeat = time.monotonic()
+                  state = phase
+                  completed = 0
+                  pending = b""
+                  saw_success = False
+                  totals = set()
+                  def consume():
+                      nonlocal pending, state, completed, saw_success
+                      if not report:
+                          return
+                      batch = (pending + lines.read()).split(b"\n")
+                      pending = batch.pop()
+                      for data in batch:
+                          line = data.decode("utf-8", errors="replace").strip()
+                          if "Test Suite '" in line and "started at" in line:
+                              name = "UI suite" if "UITests" in line else "XCTest"
+                              if state != name and state != "UI suite":
+                                  state = name
+                                  progress(state)
+                          if line.startswith("Test Case") and (" passed (" in line or " failed (" in line):
+                              completed += 1
+                              if completed % 50 == 0 or state == "UI suite":
+                                  progress(f"completed cases: {completed}")
+                          count = re.match(r"Executed (\d+) tests?, with (\d+) failures?", line)
+                          if count:
+                              values = tuple(map(int, count.groups()))
+                              if values not in totals and (values[0] >= 4 or values[1]):
+                                  progress(f"Executed {values[0]} tests, with {values[1]} failures")
+                              totals.add(values)
+                          if line == "** TEST SUCCEEDED **":
+                              progress(line)
+                              saw_success = True
+                          if line == "** TEST FAILED **" or "Testing failed:" in line:
+                              progress("XCTest failed")
+                          if "timed out" in line.lower() or "time allowance" in line.lower():
+                              progress("XCTest reported a timeout")
+                          if line.startswith("error:") or ": error:" in line:
+                              progress("build or test error")
+                  while proc.poll() is None:
+                      consume()
+                      now = time.monotonic()
+                      if now - heartbeat >= 90:
+                          progress(f"{state} in progress, completed cases: {completed}")
+                          heartbeat = now
+                      if now - began >= timeout:
+                          progress(f"{state} timeout, completed cases: {completed}")
+                          try:
+                              os.killpg(proc.pid, signal.SIGTERM)
+                              proc.wait(timeout=10)
+                          except sp.TimeoutExpired:
+                              os.killpg(proc.pid, signal.SIGKILL)
+                              proc.wait()
+                          except ProcessLookupError:
+                              pass
+                          raise SystemExit(124)
+                      time.sleep(2)
+                  consume()
+                  if proc.returncode:
+                      progress(f"{state} exited with {proc.returncode}")
+                      raise SystemExit(1)
+                  if report and (not saw_success or not totals or any(failed for _, failed in totals)):
+                      raise SystemExit("Missing successful test summary or nonzero test failures")
+                  progress(phase + " finished")
+
+          progress("select simulator")
+          devices = json.loads(sp.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"],
+                                               timeout=60, stderr=sp.DEVNULL))["devices"]
+          candidates = [(tuple(map(int, re.findall(r"\d+", runtime.split("iOS-")[-1]))), d["udid"])
+                        for runtime, values in devices.items() if "iOS-" in runtime
+                        for d in values if d.get("isAvailable") and "iPhone" in d.get("name", "")]
+          if not candidates:
+              raise SystemExit("No iPhone simulator is available")
+          version, udid = max(candidates, key=lambda pair: pair[0])
+          progress("iOS " + ".".join(map(str, version)))
+          invoke(["xcrun", "simctl", "bootstatus", udid, "-b"], 300, "boot simulator")
+          invoke(["xcodebuild", "test", "-project", "RelayLink.xcodeproj", "-scheme", "RelayLink",
+                  "-destination", "platform=iOS Simulator,id=" + udid,
+                  "-derivedDataPath", os.path.join(os.environ["RUNNER_TEMP"], "dd"),
+                  "-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "YES",
+                  "-default-test-execution-time-allowance", "720", "-maximum-test-execution-time-allowance", "900",
+                  "CODE_SIGNING_ALLOWED=NO"], 2400, "build and test", report=True)
+          PY
